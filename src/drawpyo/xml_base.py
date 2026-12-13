@@ -1,4 +1,19 @@
-from typing import Dict, Optional, Any, Union
+from typing import TYPE_CHECKING, Dict, Optional, Any, Union
+
+if TYPE_CHECKING:
+    from .page import Page
+
+
+def _link_href(value: Optional[Union[str, "Page"]]) -> Optional[str]:
+    if value is None or isinstance(value, str):
+        return value
+    # Avoid the import cycle: Page itself imports XMLBase.
+    from .page import Page
+
+    if isinstance(value, Page):
+        return f"data:page/id,{value.diagram.id}"
+    raise TypeError("link must be a URL, page link, Page, or None")
+
 
 xmlize: Dict[str, str] = {}
 xmlize[">"] = "&gt;"
@@ -40,7 +55,7 @@ class XMLBase:
 
         self._tag: Optional[str] = kwargs.get("tag", None)
         self._tooltip: Optional[str] = kwargs.get("tooltip", None)
-        self._link: Optional[str] = kwargs.get("link", None)
+        self._link = _link_href(kwargs.get("link"))
         self._link_target: Optional[str] = kwargs.get(
             "link_target", "_blank" if self._link else None
         )
@@ -80,9 +95,9 @@ class XMLBase:
         return self._link
 
     @link.setter
-    def link(self, value: Optional[str]) -> None:
-        self._link = value
-        self._sync_wrapper_field("link", value)
+    def link(self, value: Optional[Union[str, "Page"]]) -> None:
+        self._link = _link_href(value)
+        self._sync_wrapper_field("link", self._link)
         if value is None:
             # Clearing the link also drops linkTarget from wrappers.
             self._link_target = None
@@ -100,13 +115,15 @@ class XMLBase:
         else:
             self._sync_wrapper_field("linkTarget", None)
 
-    def add_link(self, link: str, link_target: Optional[str] = "_blank") -> None:
+    def add_link(
+        self, link: Union[str, "Page"], link_target: Optional[str] = "_blank"
+    ) -> None:
         """
         Add a link (external URL or internal draw.io page link such as
         ``data:page/id,<diagram_id>``) to this element.
 
         Args:
-            link (str): The target URL or draw.io page link.
+            link: The target URL, draw.io page link or destination Page.
             link_target (Optional[str]): The HTML link target attribute (e.g. ``"_blank"``).
                 Defaults to ``"_blank"``. Pass ``None`` to omit ``linkTarget``.
         """
@@ -117,7 +134,9 @@ class XMLBase:
         dicts = []
         for name in ("user_object_attributes", "object_attributes"):
             attrs = getattr(self, name, None)
-            if isinstance(attrs, dict):
+            # Empty dicts are placeholders. Populating one would insert a new
+            # wrapper on a plain cell or shadow the real wrapper's custom data.
+            if isinstance(attrs, dict) and attrs:
                 dicts.append(attrs)
         return dicts
 
