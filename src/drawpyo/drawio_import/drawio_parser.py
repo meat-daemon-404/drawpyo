@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional
 from urllib.parse import unquote
 
 from drawpyo import Page, logger
@@ -25,6 +25,9 @@ class ParsedDiagram:
     _id_map: Dict[str, DiagramBase] = field(default_factory=dict, repr=False)
     page_id: Optional[str] = None
     name: Optional[str] = None
+    _legacy_target: Optional[str] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def get_by_id(self, cell_id: str) -> Optional[DiagramBase]:
         """Get an element by its Draw.io cell ID.
@@ -48,6 +51,8 @@ class ParsedDiagram:
         offset: tuple = (0, 0),
         include_shapes: bool = True,
         include_edges: bool = True,
+        *,
+        page_map: Optional[Mapping[str, Page]] = None,
     ) -> None:
         """Attach diagram elements to a page, optionally applying an offset.
 
@@ -56,12 +61,20 @@ class ParsedDiagram:
             offset: (dx, dy) applied to top-level objects and edge points
             include_shapes: Whether to add shapes to the page
             include_edges: Whether to add edges to the page
+            page_map: Original diagram ids mapped to newly created pages for
+                cross-page links. An explicit map (even {}) disables the
+                single-page legacy fallback for files without a diagram id.
         """
         dx, dy = offset
+        source = self.page_id
+        if source is None and page_map is None:
+            source = self._legacy_target
 
         if include_shapes:
             for shape in self.shapes:
-                _update_page_links(shape, page, source_page_id=self.page_id)
+                _update_page_links(
+                    shape, page, source_page_id=source, page_map=page_map
+                )
                 shape.page = page
             if dx or dy:
                 for shape in self.shapes:
@@ -73,7 +86,9 @@ class ParsedDiagram:
 
         if include_edges:
             for edge in self.edges:
-                _update_page_links(edge, page, source_page_id=self.page_id)
+                _update_page_links(
+                    edge, page, source_page_id=source, page_map=page_map
+                )
                 edge.page = page
             if dx or dy:
                 for edge in self.edges:
@@ -142,23 +157,23 @@ def _update_page_links(
     page: Page,
     *,
     source_page_id: Optional[str] = None,
+    page_map: Optional[Mapping[str, Page]] = None,
 ) -> None:
     """Remap internal page links that pointed at the imported source page.
 
     Only links whose ``data:page/id,<id>`` target equals ``source_page_id`` are
-    rewritten to the destination page's diagram id. Links to other pages are
-    left unchanged so multi-page imports do not collapse into self-references.
-    When ``source_page_id`` is unknown, page links are left untouched.
+    rewritten to the destination page's diagram id. Links to other pages
+    are preserved unless explicitly mapped by the caller.
     """
 
     def remap(link: Optional[str]) -> Optional[str]:
         if not link or not str(link).startswith("data:page/id,"):
             return link
-        if source_page_id is None:
-            return link
         old_id = str(link).split(",", 1)[1]
-        if old_id == str(source_page_id):
+        if source_page_id is not None and old_id == str(source_page_id):
             return f"data:page/id,{page.diagram.id}"
+        if page_map is not None and old_id in page_map:
+            return f"data:page/id,{page_map[old_id].diagram.id}"
         return link
 
     user_attrs = getattr(element, "user_object_attributes", None)
@@ -458,6 +473,16 @@ def load_diagrams(file_path: str) -> List[ParsedDiagram]:
             diagram = _build_diagram(_parse_cells(model))
             diagram.page_id = page_id
             diagram.name = name
+            # Older single-page files can omit the diagram id. Retain the
+            # historical self-link fallback only for a single distinct target.
+            if len(pages) == 1 and page_id is None:
+                targets = {
+                    obj.link.removeprefix("data:page/id,")
+                    for obj in diagram._id_map.values()
+                    if obj.link and obj.link.startswith("data:page/id,")
+                }
+                if len(targets) == 1:
+                    diagram._legacy_target = targets.pop() or None
             result.append(diagram)
         return result
     except ET.ParseError as e:
